@@ -6,7 +6,7 @@
   "hr_lag_sec": 25,
   "bin_sec": 15,
   "window_days": 42,
-  "model_order": 4,
+  "model_order": 2,
   "filter_dropouts": true,
   "min_cadence_spm": 130
 }
