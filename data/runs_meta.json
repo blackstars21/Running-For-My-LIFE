@@ -1,0 +1,14 @@
+[
+  {
+    "run_id": "20261204T133738Z_21bbb49b",
+    "file_hash": "21bbb49b59c752ea",
+    "file_name": "Friday Night Run.tcx",
+    "start_time_utc": "2026-12-04T13:37:38.750000+00:00",
+    "run_date": "2026-12-04",
+    "duration_sec": 1237.2,
+    "distance_m": 3113.8,
+    "raw_points": 1237,
+    "avg_hr": 157.3,
+    "max_hr": 180
+  }
+]
