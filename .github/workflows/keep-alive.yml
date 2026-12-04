@@ -30,7 +30,7 @@ jobs:
           import os, sys
           from playwright.sync_api import sync_playwright
 
-          url = os.environ.get("STREAMLIT_APP_URL", "").strip()
+          url = os.environ.get("https://running-for-my-life-erpmspqh7srdhda5nr5gmt.streamlit.app/", "").strip()
           if not url:
               print("ERROR: STREAMLIT_APP_URL secret is not set.")
               sys.exit(1)
