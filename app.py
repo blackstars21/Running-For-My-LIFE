@@ -28,8 +28,11 @@ st.set_page_config(
 st.markdown(
     """
     <style>
+    header[data-testid="stHeader"] {
+        background: transparent;
+    }
     .block-container {
-        padding-top: 1.1rem;
+        padding-top: 3.8rem;
         padding-bottom: 3.5rem;
         padding-left: 0.9rem;
         padding-right: 0.9rem;
