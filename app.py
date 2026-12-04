@@ -1372,4 +1372,40 @@ with tab_data:
         del_label,
         type="primary" if del_count > 0 else "secondary",
         disabled=(del_count == 0),
-        use_
+        use_container_width=True,
+        key=f"bulk_del_btn_{profile_slug}",
+    ):
+        raw_df = raw_df[~raw_df["run_id"].isin(selected_ids)].reset_index(drop=True)
+        runs_meta = [m for m in runs_meta if m["run_id"] not in selected_ids]
+        st.session_state["raw_df"] = raw_df
+        st.session_state["runs_meta"] = runs_meta
+        st.session_state[sel_state_key] = set()
+        sync_msg = save_store(selected_profile, raw_df, runs_meta, sync_github=True)
+        st.session_state["last_sync_status"] = sync_msg
+        st.rerun()
+
+    st.divider()
+    c_dl1, c_dl2 = st.columns(2)
+    with c_dl1:
+        st.download_button(
+            "⬇️ Export Clean Bins (CSV)",
+            data=clean_all.to_csv(index=False).encode("utf-8"),
+            file_name=f"{profile_slug}_hr_pace_clean_bins.csv",
+            mime="text/csv",
+            use_container_width=True,
+        )
+    with c_dl2:
+        backup_payload = json.dumps(
+            {
+                "profile": selected_profile,
+                "runs_meta": runs_meta,
+                "trackpoints": raw_df.assign(time=raw_df["time"].astype(str)).to_dict(orient="records"),
+            }
+        ).encode("utf-8")
+        st.download_button(
+            "💾 Full Backup (JSON)",
+            data=backup_payload,
+            file_name=f"{profile_slug}_hr_pace_backup.json",
+            mime="application/json",
+            use_container_width=True,
+        )
