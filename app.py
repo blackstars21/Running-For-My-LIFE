@@ -3,10 +3,9 @@ import hashlib
 import io
 import json
 import math
-import os
 import re
 import xml.etree.ElementTree as ET
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
 from pathlib import Path
 
 import numpy as np
@@ -61,13 +60,6 @@ st.markdown(
         color: #CBD5E1;
         margin-top: 3px;
     }
-    .zone-pill {
-        display: inline-block;
-        padding: 2px 9px;
-        border-radius: 999px;
-        font-weight: 600;
-        font-size: 0.78rem;
-    }
     div[data-testid="stFileUploader"] section {
         padding: 0.75rem;
         border-radius: 12px;
@@ -78,26 +70,51 @@ st.markdown(
 )
 
 # ---------------------------------------------------------------------------
-# Storage Paths & Persistence Layer (Local + Optional GitHub Repo Sync)
+# Profiles & Per-Profile Storage Layer (Local + Optional GitHub Repo Sync)
 # ---------------------------------------------------------------------------
-DATA_DIR = Path("data")
-DATA_DIR.mkdir(parents=True, exist_ok=True)
-POINTS_PATH = DATA_DIR / "trackpoints.parquet"
-RUNS_META_PATH = DATA_DIR / "runs_meta.json"
-SETTINGS_PATH = DATA_DIR / "user_settings.json"
-
-DEFAULT_SETTINGS = {
-    "hr_max": 196,
-    "hr_rest": 52,
-    "cutoff_pace_sec": 390,      # 6:30 /km
-    "fastest_pace_sec": 150,     # 2:30 /km sanity cap
-    "hr_lag_sec": 25,            # Cardiac kinetics lag
-    "bin_sec": 15,               # Steady-state smoothing bin
-    "window_days": 42,           # 6-week chronic fitness window
-    "model_order": 1,            # 1 = linear HR(v), 2 = quadratic HR(v)
-    "filter_dropouts": True,     # Reject sudden GPS speed crashes
-    "min_cadence_spm": 130,      # Walking/stopped gate when cadence exists
+PROFILES = {
+    "Ian": {
+        "slug": "ian",
+        "default_hr_max": 196,
+        "default_hr_rest": 52,
+    },
+    "Chee Yung": {
+        "slug": "chee_yung",
+        "default_hr_max": 195,
+        "default_hr_rest": 60,
+    },
 }
+SLUG_TO_NAME = {v["slug"]: k for k, v in PROFILES.items()}
+
+DATA_ROOT = Path("data")
+DATA_ROOT.mkdir(parents=True, exist_ok=True)
+
+
+def get_default_settings(profile_name: str) -> dict:
+    p = PROFILES[profile_name]
+    return {
+        "hr_max": p["default_hr_max"],
+        "hr_rest": p["default_hr_rest"],
+        "cutoff_pace_sec": 390,      # 6:30 /km
+        "fastest_pace_sec": 150,     # 2:30 /km sanity cap
+        "hr_lag_sec": 25,            # Cardiac kinetics lag
+        "bin_sec": 15,               # Steady-state smoothing bin
+        "window_days": 42,           # 6-week chronic fitness window
+        "model_order": 1,            # 1 = linear HR(v), 2 = quadratic HR(v)
+        "filter_dropouts": True,     # Reject sudden GPS speed crashes
+        "min_cadence_spm": 130,      # Walking/stopped gate when cadence exists
+    }
+
+
+def get_profile_paths(slug: str) -> tuple[Path, Path, Path, Path]:
+    pdir = DATA_ROOT / slug
+    pdir.mkdir(parents=True, exist_ok=True)
+    return (
+        pdir,
+        pdir / "trackpoints.parquet",
+        pdir / "runs_meta.json",
+        pdir / "user_settings.json",
+    )
 
 
 def github_sync_enabled() -> bool:
@@ -138,37 +155,67 @@ def github_push_file(repo_path: str, raw_bytes: bytes, commit_msg: str) -> tuple
     return False, f"GitHub sync error ({put_resp.status_code})"
 
 
-def load_settings() -> dict:
-    if SETTINGS_PATH.exists():
-        try:
-            saved = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
-            return {**DEFAULT_SETTINGS, **saved}
-        except Exception:
-            pass
-    return DEFAULT_SETTINGS.copy()
+def load_settings(profile_name: str) -> dict:
+    slug = PROFILES[profile_name]["slug"]
+    defaults = get_default_settings(profile_name)
+    _, _, _, settings_path = get_profile_paths(slug)
+
+    # Check profile-specific settings first, then legacy root path for Ian
+    candidate_paths = [settings_path]
+    if slug == "ian":
+        candidate_paths.append(DATA_ROOT / "user_settings.json")
+
+    for path in candidate_paths:
+        if path.exists():
+            try:
+                saved = json.loads(path.read_text(encoding="utf-8"))
+                return {**defaults, **saved}
+            except Exception:
+                pass
+    return defaults
 
 
-def save_settings(settings: dict) -> None:
+def save_settings(profile_name: str, settings: dict, sync_github: bool = True) -> None:
+    slug = PROFILES[profile_name]["slug"]
+    _, _, _, settings_path = get_profile_paths(slug)
     raw = json.dumps(settings, indent=2).encode("utf-8")
-    SETTINGS_PATH.write_bytes(raw)
+    settings_path.write_bytes(raw)
+    if sync_github and github_sync_enabled():
+        github_push_file(
+            f"data/{slug}/user_settings.json",
+            raw,
+            f"Auto-save settings ({profile_name})",
+        )
 
 
-def load_store() -> tuple[pd.DataFrame, list[dict]]:
-    if POINTS_PATH.exists() and RUNS_META_PATH.exists():
-        try:
-            df = pd.read_parquet(POINTS_PATH)
-            meta = json.loads(RUNS_META_PATH.read_text(encoding="utf-8"))
-            if not df.empty:
-                df["time"] = pd.to_datetime(df["time"], utc=True)
-            return df, meta
-        except Exception:
-            pass
+def load_store(profile_name: str) -> tuple[pd.DataFrame, list[dict]]:
+    slug = PROFILES[profile_name]["slug"]
+    _, points_path, meta_path, _ = get_profile_paths(slug)
+
+    pairs = [(points_path, meta_path)]
+    # Backward-compatible fallback so Ian's existing uploaded runs stay intact
+    if slug == "ian":
+        pairs.append((DATA_ROOT / "trackpoints.parquet", DATA_ROOT / "runs_meta.json"))
+
+    for pq_p, meta_p in pairs:
+        if pq_p.exists() and meta_p.exists():
+            try:
+                df = pd.read_parquet(pq_p)
+                meta = json.loads(meta_p.read_text(encoding="utf-8"))
+                if not df.empty:
+                    df["time"] = pd.to_datetime(df["time"], utc=True)
+                return df, meta
+            except Exception:
+                pass
     return pd.DataFrame(), []
 
 
-def save_store(df: pd.DataFrame, meta: list[dict], sync_github: bool = True) -> str:
+def save_store(profile_name: str, df: pd.DataFrame, meta: list[dict], sync_github: bool = True) -> str:
+    slug = PROFILES[profile_name]["slug"]
+    _, points_path, meta_path, _ = get_profile_paths(slug)
+
     meta_bytes = json.dumps(meta, indent=2).encode("utf-8")
-    RUNS_META_PATH.write_bytes(meta_bytes)
+    meta_path.write_bytes(meta_bytes)
 
     buf = io.BytesIO()
     if df.empty:
@@ -183,13 +230,25 @@ def save_store(df: pd.DataFrame, meta: list[dict], sync_github: bool = True) -> 
     else:
         df.to_parquet(buf, index=False)
     pq_bytes = buf.getvalue()
-    POINTS_PATH.write_bytes(pq_bytes)
+    points_path.write_bytes(pq_bytes)
 
     if sync_github and github_sync_enabled():
-        ok1, msg1 = github_push_file("data/runs_meta.json", meta_bytes, "Auto-save TCX metadata")
-        ok2, _ = github_push_file("data/trackpoints.parquet", pq_bytes, "Auto-save TCX trackpoints")
-        return "Auto-saved locally & synced to GitHub" if (ok1 and ok2) else f"Saved locally ({msg1})"
-    return "Auto-saved to app storage"
+        ok1, msg1 = github_push_file(
+            f"data/{slug}/runs_meta.json",
+            meta_bytes,
+            f"Auto-save TCX metadata ({profile_name})",
+        )
+        ok2, _ = github_push_file(
+            f"data/{slug}/trackpoints.parquet",
+            pq_bytes,
+            f"Auto-save TCX trackpoints ({profile_name})",
+        )
+        return (
+            f"Auto-saved ({profile_name}) & synced to GitHub"
+            if (ok1 and ok2)
+            else f"Saved locally ({msg1})"
+        )
+    return f"Auto-saved ({profile_name}) to local storage"
 
 
 # ---------------------------------------------------------------------------
@@ -230,7 +289,6 @@ def haversine_m(lat1, lon1, lat2, lon2):
 # ---------------------------------------------------------------------------
 def parse_tcx_bytes(raw_bytes: bytes, file_name: str) -> tuple[pd.DataFrame, dict]:
     text = raw_bytes.decode("utf-8", errors="ignore")
-    # Strip XML namespaces & prefixes for fast, rock-solid ElementTree parsing
     text = re.sub(r'\sxmlns(:\w+)?="[^"]+"', "", text)
     text = re.sub(r'\s\w+:schemaLocation="[^"]+"', "", text)
     text = re.sub(r"<(/?)\w+:", r"<\1", text)
@@ -276,7 +334,6 @@ def parse_tcx_bytes(raw_bytes: bytes, file_name: str) -> tuple[pd.DataFrame, dic
     dt = df["time"].diff().dt.total_seconds().fillna(1.0).clip(lower=0.2)
     df["elapsed_sec"] = (df["time"] - df["time"].iloc[0]).dt.total_seconds()
 
-    # Fallback speed derivation if <Speed> is missing or all NaN
     if df["speed_ms"].isna().all():
         if not df["distance_m"].isna().all():
             dd = df["distance_m"].diff().fillna(0.0).clip(lower=0.0)
@@ -285,7 +342,6 @@ def parse_tcx_bytes(raw_bytes: bytes, file_name: str) -> tuple[pd.DataFrame, dic
             dd = haversine_m(df["lat"].shift(1), df["lon"].shift(1), df["lat"], df["lon"]).fillna(0.0)
             df["speed_ms"] = (dd / dt).rolling(3, min_periods=1, center=True).mean()
 
-    # Standardize cadence: Apple Watch / Garmin TCX logs cycles/min (half of steps/min)
     valid_cad = df["cadence_raw"].dropna()
     if not valid_cad.empty and valid_cad.median() < 115:
         df["cadence_spm"] = df["cadence_raw"] * 2.0
@@ -322,7 +378,7 @@ def parse_tcx_bytes(raw_bytes: bytes, file_name: str) -> tuple[pd.DataFrame, dic
 
 
 # ---------------------------------------------------------------------------
-# Signal Filtering, Lag Alignment & Binning
+# Signal Filtering, Lag Alignment & Steady-State Binning
 # ---------------------------------------------------------------------------
 def process_trackpoints(df: pd.DataFrame, settings: dict) -> pd.DataFrame:
     if df.empty:
@@ -393,7 +449,7 @@ def process_trackpoints(df: pd.DataFrame, settings: dict) -> pd.DataFrame:
 
         agg["speed_kmh"] = agg["speed_ms"] * 3.6
 
-        # Steady-state filter: strip accelerations, decelerations, and interval recovery drops
+        # Steady-state filter: strip sharp accelerations & interval recovery drops
         dv_kmh = agg["speed_kmh"].diff().abs().fillna(0.0)
         dhr = agg["hr"].diff().fillna(0.0)
         steady_mask = (dv_kmh <= 0.8) & (dhr >= -4.0)
@@ -408,8 +464,9 @@ def process_trackpoints(df: pd.DataFrame, settings: dict) -> pd.DataFrame:
         return pd.DataFrame()
     return pd.concat(processed_runs, ignore_index=True)
 
+
 # ---------------------------------------------------------------------------
-# Mathematical Regression & Prediction Engine
+# Robust Physiological Regression & Prediction Engine
 # ---------------------------------------------------------------------------
 def fit_hr_speed_model(df: pd.DataFrame, order: int = 1) -> dict | None:
     if df.empty or len(df) < 6:
@@ -433,7 +490,6 @@ def fit_hr_speed_model(df: pd.DataFrame, order: int = 1) -> dict | None:
             dof = n - 3
 
     if order == 1:
-        # Robust Theil-Sen slope resists outlier recovery/drift clusters
         res = stats.theilslopes(y, x)
         slope, intercept = float(res.slope), float(res.intercept)
         if slope < 4.0:
@@ -466,24 +522,22 @@ def fit_hr_speed_model(df: pd.DataFrame, order: int = 1) -> dict | None:
         "v_max": float(np.max(x)),
     }
 
+
 def predict_hr_from_speed(model: dict, v_kmh: np.ndarray | float):
     v = np.asarray(v_kmh, dtype=float)
     hr_pred = np.polyval(model["coeffs"], v)
-    # 90% prediction interval half-width
     leverage = 1.0 + (1.0 / model["n"]) + ((v - model["x_mean"]) ** 2) / max(model["sxx"], 1e-6)
     half_width = model["t_crit"] * model["s_err"] * np.sqrt(leverage)
     return hr_pred, hr_pred - half_width, hr_pred + half_width
 
 
 def predict_speed_from_hr(model: dict, target_hr: float) -> tuple[float | None, float | None, float | None]:
-    """Inverts HR(v) to solve for target speed v (km/h) and +/- 1 sigma_pred speed bounds."""
     coeffs = model["coeffs"]
     if model["order"] == 1:
         slope, intercept = coeffs[0], coeffs[1]
         if abs(slope) < 1e-5:
             return None, None, None
         v_mid = (target_hr - intercept) / slope
-        # Invert upper/lower HR band to get pace/speed uncertainty band
         v_low_hr = ((target_hr - model["s_err"]) - intercept) / slope
         v_high_hr = ((target_hr + model["s_err"]) - intercept) / slope
         return float(v_mid), float(min(v_low_hr, v_high_hr)), float(max(v_low_hr, v_high_hr))
@@ -494,14 +548,12 @@ def predict_speed_from_hr(model: dict, target_hr: float) -> tuple[float | None, 
         if not real_roots:
             return None, None, None
         v_mid = min(real_roots, key=lambda r: abs(r - model["x_mean"]))
-        # Local derivative dHR/dv = 2av + b for uncertainty propagation
         local_slope = abs(2.0 * a * v_mid + b)
         dv = model["s_err"] / max(local_slope, 1.0)
         return v_mid, max(5.0, v_mid - dv), min(26.0, v_mid + dv)
 
 
 def build_hr_zones(hr_max: int, hr_rest: int) -> list[dict]:
-    """Karvonen Heart Rate Reserve (HRR) zones."""
     hrr = max(hr_max - hr_rest, 40)
     specs = [
         ("Z1", "Recovery", 0.50, 0.60, "#64748B"),
@@ -528,36 +580,56 @@ def build_hr_zones(hr_max: int, hr_rest: int) -> list[dict]:
 
 
 # ---------------------------------------------------------------------------
-# Initialize Session State
+# Header & Isolated Profile Selector (Supports ?profile=ian / ?profile=chee_yung)
 # ---------------------------------------------------------------------------
-if "settings" not in st.session_state:
-    st.session_state["settings"] = load_settings()
-if "raw_df" not in st.session_state or "runs_meta" not in st.session_state:
-    df_init, meta_init = load_store()
+profile_names = list(PROFILES.keys())
+qp_slug = st.query_params.get("profile", "")
+default_profile = SLUG_TO_NAME.get(qp_slug, "Ian")
+
+h_col1, h_col2 = st.columns([1.6, 1.4], vertical_alignment="center")
+with h_col1:
+    st.markdown("### 🫀 HR ↔ Pace Lab")
+with h_col2:
+    selected_profile = st.radio(
+        "Runner Profile",
+        options=profile_names,
+        index=profile_names.index(default_profile),
+        horizontal=True,
+        label_visibility="collapsed",
+        key="profile_selector",
+    )
+
+profile_slug = PROFILES[selected_profile]["slug"]
+if st.query_params.get("profile") != profile_slug:
+    st.query_params["profile"] = profile_slug
+
+# Reload isolated state whenever active profile switches
+if st.session_state.get("loaded_profile") != selected_profile:
+    st.session_state["loaded_profile"] = selected_profile
+    st.session_state["settings"] = load_settings(selected_profile)
+    df_init, meta_init = load_store(selected_profile)
     st.session_state["raw_df"] = df_init
     st.session_state["runs_meta"] = meta_init
-if "last_sync_status" not in st.session_state:
     st.session_state["last_sync_status"] = (
-        "GitHub Auto-Sync Ready" if github_sync_enabled() else "Local Auto-Save Active"
+        f"Profile: {selected_profile} • GitHub Auto-Sync Ready"
+        if github_sync_enabled()
+        else f"Profile: {selected_profile} • Local Auto-Save Active"
     )
 
 settings = st.session_state["settings"]
 raw_df: pd.DataFrame = st.session_state["raw_df"]
 runs_meta: list[dict] = st.session_state["runs_meta"]
 
-# ---------------------------------------------------------------------------
-# Header & Multi-File Auto-Saving TCX Uploader
-# ---------------------------------------------------------------------------
-st.markdown("### 🫀 HR ↔ Pace Lab")
-st.caption(
-    f"GPS-Filtered Physiological Pacing Model • {st.session_state['last_sync_status']}"
-)
+st.caption(st.session_state["last_sync_status"])
 
+# ---------------------------------------------------------------------------
+# Multi-File Auto-Saving TCX Uploader (Scoped to Active Profile)
+# ---------------------------------------------------------------------------
 uploaded_files = st.file_uploader(
-    "Upload Apple Watch `.tcx` files (auto-saves & updates model immediately)",
+    f"Upload `.tcx` files for **{selected_profile}** (auto-saves & updates model)",
     type=["tcx", "xml"],
     accept_multiple_files=True,
-    key="tcx_multi_uploader",
+    key=f"tcx_multi_uploader_{profile_slug}",
 )
 
 if uploaded_files:
@@ -583,55 +655,80 @@ if uploaded_files:
             errors.append(f"{uf.name}: {exc}")
 
     if new_dfs:
-        combined = pd.concat([raw_df] + new_dfs, ignore_index=True) if not raw_df.empty else pd.concat(new_dfs, ignore_index=True)
+        combined = (
+            pd.concat([raw_df] + new_dfs, ignore_index=True)
+            if not raw_df.empty
+            else pd.concat(new_dfs, ignore_index=True)
+        )
         combined = combined.sort_values("time").reset_index(drop=True)
         runs_meta = sorted(runs_meta, key=lambda m: m["start_time_utc"])
         st.session_state["raw_df"] = combined
         st.session_state["runs_meta"] = runs_meta
         raw_df = combined
-        sync_msg = save_store(raw_df, runs_meta, sync_github=True)
+        sync_msg = save_store(selected_profile, raw_df, runs_meta, sync_github=True)
         st.session_state["last_sync_status"] = sync_msg
-        st.success(f"Added {len(added_names)} run(s) ({', '.join(added_names)}) — {sync_msg}.")
+        st.success(f"Added {len(added_names)} run(s) to **{selected_profile}** — {sync_msg}.")
     elif skipped_dups > 0 and not errors:
-        st.info(f"All {skipped_dups} uploaded file(s) are already saved in your database.")
+        st.info(f"All {skipped_dups} uploaded file(s) are already saved under **{selected_profile}**.")
 
     for err in errors:
         st.error(err)
 
 # ---------------------------------------------------------------------------
-# Compact Physiology & Signal Filter Controls (Mobile-Friendly Expander)
+# Compact Physiology & Signal Filter Controls (Scoped to Active Profile)
 # ---------------------------------------------------------------------------
-with st.expander("⚙️ Physiology, GPS Cutoff & Fitness Window Settings", expanded=False):
+with st.expander(f"⚙️ {selected_profile}'s Physiology, GPS Cutoff & Window Settings", expanded=False):
     c1, c2 = st.columns(2)
+    win_opts = [14, 28, 42, 60, 90, 180, 3650]
+    bin_opts = [1, 10, 15, 30]
     with c1:
-        hr_max_in = st.number_input("Max HR (bpm)", min_value=140, max_value=230, value=int(settings["hr_max"]), step=1)
-        cutoff_min = st.number_input("Slowest Valid Pace (min)", min_value=4, max_value=12, value=int(settings["cutoff_pace_sec"] // 60), step=1)
+        hr_max_in = st.number_input(
+            "Max HR (bpm)", min_value=140, max_value=230, value=int(settings["hr_max"]), step=1,
+            key=f"hr_max_{profile_slug}",
+        )
+        cutoff_min = st.number_input(
+            "Slowest Valid Pace (min)", min_value=4, max_value=12, value=int(settings["cutoff_pace_sec"] // 60), step=1,
+            key=f"cutoff_min_{profile_slug}",
+        )
         window_days_in = st.selectbox(
             "Active Fitness Window",
-            options=[14, 28, 42, 60, 90, 180, 3650],
-            index=[14, 28, 42, 60, 90, 180, 3650].index(settings["window_days"]) if settings["window_days"] in [14, 28, 42, 60, 90, 180, 3650] else 2,
+            options=win_opts,
+            index=win_opts.index(settings["window_days"]) if settings["window_days"] in win_opts else 2,
             format_func=lambda d: "All Time" if d >= 3650 else f"Last {d} days ({d // 7} wks)",
+            key=f"win_days_{profile_slug}",
         )
-        hr_lag_in = st.slider("Cardiac Lag Alignment (s)", min_value=0, max_value=60, value=int(settings["hr_lag_sec"]), step=5)
+        hr_lag_in = st.slider(
+            "Cardiac Lag Alignment (s)", min_value=0, max_value=60, value=int(settings["hr_lag_sec"]), step=5,
+            key=f"hr_lag_{profile_slug}",
+        )
     with c2:
-        hr_rest_in = st.number_input("Resting HR (bpm)", min_value=30, max_value=100, value=int(settings["hr_rest"]), step=1)
-        cutoff_sec = st.number_input("Slowest Valid Pace (sec)", min_value=0, max_value=55, value=int(settings["cutoff_pace_sec"] % 60), step=5)
+        hr_rest_in = st.number_input(
+            "Resting HR (bpm)", min_value=30, max_value=100, value=int(settings["hr_rest"]), step=1,
+            key=f"hr_rest_{profile_slug}",
+        )
+        cutoff_sec = st.number_input(
+            "Slowest Valid Pace (sec)", min_value=0, max_value=55, value=int(settings["cutoff_pace_sec"] % 60), step=5,
+            key=f"cutoff_sec_{profile_slug}",
+        )
         bin_sec_in = st.selectbox(
             "Steady-State Binning",
-            options=[1, 10, 15, 30],
-            index=[1, 10, 15, 30].index(settings["bin_sec"]) if settings["bin_sec"] in [1, 10, 15, 30] else 2,
+            options=bin_opts,
+            index=bin_opts.index(settings["bin_sec"]) if settings["bin_sec"] in bin_opts else 2,
             format_func=lambda s: "Raw 1s points" if s == 1 else f"{s}s median bins",
+            key=f"bin_sec_{profile_slug}",
         )
         model_order_in = st.selectbox(
             "Regression Curve",
             options=[1, 2],
             index=0 if settings["model_order"] == 1 else 1,
             format_func=lambda o: "Linear HR(v) — Aerobic Standard" if o == 1 else "Quadratic HR(v) — Upper-End Curve",
+            key=f"order_{profile_slug}",
         )
 
     filter_dropouts_in = st.checkbox(
         "Reject mid-run GPS speed dropouts (cadence steady but speed crashes >28%)",
         value=bool(settings["filter_dropouts"]),
+        key=f"dropouts_{profile_slug}",
     )
 
     new_settings = {
@@ -649,16 +746,16 @@ with st.expander("⚙️ Physiology, GPS Cutoff & Fitness Window Settings", expa
     if new_settings != settings:
         st.session_state["settings"] = new_settings
         settings = new_settings
-        save_settings(settings)
+        save_settings(selected_profile, settings, sync_github=True)
         st.rerun()
 
 # ---------------------------------------------------------------------------
-# Empty State Onboarding (When No Runs Uploaded Yet)
+# Empty State Onboarding
 # ---------------------------------------------------------------------------
 if raw_df.empty:
     st.info(
-        "No TCX runs stored yet. Tap **Browse files** above to upload one or more `.tcx` files "
-        "(exported via HealthFit, WorkOutDoors, or Strava). Your data auto-saves immediately."
+        f"No TCX runs stored for **{selected_profile}** yet. Tap **Browse files** above to upload "
+        "one or more `.tcx` files. Uploads are saved exclusively under this profile."
     )
     st.stop()
 
@@ -682,10 +779,10 @@ prev_window_start = window_start - timedelta(days=settings["window_days"])
 active_df = clean_all[clean_all["time"] >= window_start].copy()
 if len(active_df) < 6:
     active_df = clean_all.copy()
-    window_note = "Showing all stored runs (insufficient points in active window)"
+    window_note = f"{selected_profile} • Showing all stored runs (insufficient points in active window)"
 else:
     window_note = (
-        f"Active window: {active_df['run_date'].min()} to {active_df['run_date'].max()} "
+        f"{selected_profile} • Active window: {active_df['run_date'].min()} to {active_df['run_date'].max()} "
         f"({active_df['run_id'].nunique()} runs, {len(active_df)} clean bins)"
     )
 
@@ -716,6 +813,7 @@ with tab_target:
         options=["Target HR → Recommended Pace", "Target Pace → Expected HR"],
         horizontal=True,
         label_visibility="collapsed",
+        key=f"solver_dir_{profile_slug}",
     )
 
     if direction == "Target HR → Recommended Pace":
@@ -725,6 +823,7 @@ with tab_target:
             max_value=int(settings["hr_max"]),
             value=min(152, int(settings["hr_max"] - 10)),
             step=1,
+            key=f"target_hr_{profile_slug}",
         )
         v_pred, v_lo, v_hi = predict_speed_from_hr(model, target_hr)
         matched_zone = next((z for z in zones if z["lo_bpm"] <= target_hr <= z["hi_bpm"]), zones[-1])
@@ -756,9 +855,9 @@ with tab_target:
     else:
         c_p1, c_p2 = st.columns(2)
         with c_p1:
-            p_min_in = st.number_input("Target Pace (min)", min_value=2, max_value=9, value=5, step=1)
+            p_min_in = st.number_input("Target Pace (min)", min_value=2, max_value=9, value=5, step=1, key=f"pmin_{profile_slug}")
         with c_p2:
-            p_sec_in = st.number_input("Target Pace (sec)", min_value=0, max_value=55, value=0, step=5)
+            p_sec_in = st.number_input("Target Pace (sec)", min_value=0, max_value=55, value=0, step=5, key=f"psec_{profile_slug}")
         target_pace_sec = p_min_in * 60 + p_sec_in
         v_in = pace_sec_to_speed_kmh(target_pace_sec)
         hr_mid, hr_lo, hr_hi = predict_hr_from_speed(model, v_in)
@@ -778,7 +877,6 @@ with tab_target:
             unsafe_allow_html=True,
         )
 
-    # Model Equation & Fit Diagnostics
     if model["order"] == 1:
         m_val, c_val = model["coeffs"]
         eq_latex = (
@@ -796,7 +894,6 @@ with tab_target:
     m2.metric("Residual σₑ", f"±{model['s_err']:.1f} bpm")
     m3.metric("Clean Bins", f"{model['n']}")
 
-    # HR Zone Cheat Sheet Table
     st.markdown("**Heart Rate Zones & Model-Derived Target Paces**")
     zone_rows = []
     for z in zones:
@@ -825,11 +922,13 @@ with tab_model:
         "X-Axis Domain",
         options=["Pace (min/km)", "Speed (km/h) — Linear Physics"],
         horizontal=True,
+        key=f"x_mode_{profile_slug}",
     )
     show_prev = st.checkbox(
         "Overlay Previous Fitness Window for Comparison",
         value=prev_model is not None,
         disabled=prev_model is None,
+        key=f"show_prev_{profile_slug}",
     )
 
     v_grid = np.linspace(max(6.0, model["v_min"] - 0.6), min(22.0, model["v_max"] + 0.6), 120)
@@ -839,7 +938,6 @@ with tab_model:
 
     if x_mode.startswith("Pace"):
         p_grid = 60.0 / v_grid
-        # 90% Prediction Band
         fig.add_trace(
             go.Scatter(
                 x=np.concatenate([p_grid, p_grid[::-1]]),
@@ -851,7 +949,6 @@ with tab_model:
                 hoverinfo="skip",
             )
         )
-        # Scatter points colored by Run Date
         for r_date, r_grp in active_df.groupby("run_date"):
             fig.add_trace(
                 go.Scatter(
@@ -860,11 +957,13 @@ with tab_model:
                     mode="markers",
                     name=r_date,
                     marker=dict(size=6, opacity=0.72),
-                    customdata=np.stack([r_grp["pace_min"].apply(lambda m: sec_to_pace_str(m * 60)), r_grp["speed_kmh"]], axis=-1),
+                    customdata=np.stack(
+                        [r_grp["pace_min"].apply(lambda m: sec_to_pace_str(m * 60)), r_grp["speed_kmh"]],
+                        axis=-1,
+                    ),
                     hovertemplate="Pace: %{customdata[0]} /km (%{customdata[1]:.1f} km/h)<br>HR: %{y:.0f} bpm<extra></extra>",
                 )
             )
-        # Model Fit Line
         fig.add_trace(
             go.Scatter(
                 x=p_grid,
@@ -876,7 +975,6 @@ with tab_model:
                 hovertemplate="Model: %{customdata} /km → %{y:.1f} bpm<extra></extra>",
             )
         )
-        # Previous Window Comparison
         if show_prev and prev_model is not None:
             hr_prev_grid, _, _ = predict_hr_from_speed(prev_model, v_grid)
             fig.add_trace(
@@ -888,7 +986,6 @@ with tab_model:
                     name="Previous Window Fit",
                 )
             )
-        # Cutoff Vertical Marker
         cutoff_min_val = settings["cutoff_pace_sec"] / 60.0
         fig.add_vline(
             x=cutoff_min_val,
@@ -952,7 +1049,6 @@ with tab_model:
         )
         fig.update_xaxes(title="Speed (km/h)")
 
-    # Horizontal Zone Thresholds
     for z in zones[1:]:
         fig.add_hline(
             y=z["lo_bpm"],
@@ -976,10 +1072,10 @@ with tab_model:
 # TAB 3: Longitudinal Aerobic Fitness Progression
 # ===========================================================================
 with tab_trend:
-    st.markdown("**Aerobic Efficiency & Predicted Pace Over Time**")
+    st.markdown(f"**{selected_profile}'s Aerobic Efficiency & Predicted Pace Over Time**")
     st.caption(
-        "Tracks how fast you run at a standardized 150 bpm and 165 bpm reference heart rate across runs. "
-        "Lower pace (faster) at the same HR = improved aerobic fitness."
+        "Tracks estimated pace at a standardized 150 bpm and 165 bpm reference heart rate across runs. "
+        "Higher on the chart (faster pace at the same HR) = improved aerobic fitness."
     )
 
     trend_rows = []
@@ -987,10 +1083,8 @@ with tab_trend:
         grp = grp.sort_values("elapsed_sec")
         mean_v_kmh = float(grp["speed_kmh"].mean())
         mean_hr = float(grp["hr"].mean())
-        # Efficiency Factor (EF) = speed (m/min) / HR
         ef = (mean_v_kmh * 1000.0 / 60.0) / mean_hr if mean_hr > 0 else np.nan
 
-        # Aerobic decoupling (1st half vs 2nd half EF drift)
         mid_idx = len(grp) // 2
         if mid_idx >= 4:
             ef1 = (grp["speed_kmh"].iloc[:mid_idx].mean() * 1000.0 / 60.0) / grp["hr"].iloc[:mid_idx].mean()
@@ -999,13 +1093,12 @@ with tab_trend:
         else:
             decoupling_pct = np.nan
 
-        # Per-run linear fit if speed range >= 1.2 km/h, else anchor to global slope
         run_fit = fit_hr_speed_model(grp, order=1)
-        if run_fit and run_fit["r2"] >= 0.25 and (run_fit["v_max"] - run_fit["v_min"]) >= 1.2:
+        if run_fit and not run_fit.get("constrained") and run_fit["r2"] >= 0.25 and (run_fit["v_max"] - run_fit["v_min"]) >= 1.2:
             v150, _, _ = predict_speed_from_hr(run_fit, 150.0)
             v165, _, _ = predict_speed_from_hr(run_fit, 165.0)
         else:
-            slope_ref = model["coeffs"][0] if model["order"] == 1 else 12.0
+            slope_ref = model["coeffs"][0] if model["order"] == 1 else 10.0
             v150 = mean_v_kmh + (150.0 - mean_hr) / max(slope_ref, 4.0)
             v165 = mean_v_kmh + (165.0 - mean_hr) / max(slope_ref, 4.0)
 
@@ -1075,9 +1168,8 @@ with tab_trend:
 # TAB 4: Stored Run Management, Quality Audit & Backup
 # ===========================================================================
 with tab_data:
-    st.markdown(f"**Stored Runs ({len(runs_meta)})**")
+    st.markdown(f"**{selected_profile}'s Stored Runs ({len(runs_meta)})**")
 
-    # Retention audit per run (shows how much GPS noise was stripped)
     valid_counts = clean_all.groupby("run_id").size().to_dict()
     audit_rows = []
     for m in reversed(runs_meta):
@@ -1095,16 +1187,22 @@ with tab_data:
         )
     st.dataframe(pd.DataFrame(audit_rows), hide_index=True, use_container_width=True)
 
-    # Delete specific run
-    run_options = {f"{m['run_date']} — {m['file_name']} ({m['run_id'][-6:]})": m["run_id"] for m in reversed(runs_meta)}
-    selected_label = st.selectbox("Select a run to delete", options=list(run_options.keys()))
-    if st.button("🗑️ Delete Selected Run", use_container_width=True):
+    run_options = {
+        f"{m['run_date']} — {m['file_name']} ({m['run_id'][-6:]})": m["run_id"]
+        for m in reversed(runs_meta)
+    }
+    selected_label = st.selectbox(
+        "Select a run to delete",
+        options=list(run_options.keys()),
+        key=f"del_sel_{profile_slug}",
+    )
+    if st.button("🗑️ Delete Selected Run", use_container_width=True, key=f"del_btn_{profile_slug}"):
         target_id = run_options[selected_label]
         raw_df = raw_df[raw_df["run_id"] != target_id].reset_index(drop=True)
         runs_meta = [m for m in runs_meta if m["run_id"] != target_id]
         st.session_state["raw_df"] = raw_df
         st.session_state["runs_meta"] = runs_meta
-        sync_msg = save_store(raw_df, runs_meta, sync_github=True)
+        sync_msg = save_store(selected_profile, raw_df, runs_meta, sync_github=True)
         st.session_state["last_sync_status"] = sync_msg
         st.rerun()
 
@@ -1114,13 +1212,14 @@ with tab_data:
         st.download_button(
             "⬇️ Export Clean Bins (CSV)",
             data=clean_all.to_csv(index=False).encode("utf-8"),
-            file_name="hr_pace_clean_bins.csv",
+            file_name=f"{profile_slug}_hr_pace_clean_bins.csv",
             mime="text/csv",
             use_container_width=True,
         )
     with c_dl2:
         backup_payload = json.dumps(
             {
+                "profile": selected_profile,
                 "runs_meta": runs_meta,
                 "trackpoints": raw_df.assign(time=raw_df["time"].astype(str)).to_dict(orient="records"),
             }
@@ -1128,7 +1227,7 @@ with tab_data:
         st.download_button(
             "💾 Full Backup (JSON)",
             data=backup_payload,
-            file_name="hr_pace_backup.json",
+            file_name=f"{profile_slug}_hr_pace_backup.json",
             mime="application/json",
             use_container_width=True,
         )
