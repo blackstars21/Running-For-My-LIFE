@@ -14,6 +14,7 @@ import plotly.graph_objects as go
 import requests
 import streamlit as st
 from scipy import stats
+from scipy.optimize import isotonic_regression
 
 # ---------------------------------------------------------------------------
 # Page Config & iPhone-First Styling
@@ -373,8 +374,19 @@ def parse_workout_bytes(raw_bytes: bytes, file_name: str) -> tuple[pd.DataFrame,
     else:
         dd = df["distance_m"].diff().fillna(0.0).clip(lower=0.0)
 
+    derived_spd = (dd / dt).rolling(3, min_periods=1, center=True).mean()
     if df["speed_ms"].isna().all():
-        df["speed_ms"] = (dd / dt).rolling(3, min_periods=1, center=True).mean()
+        df["speed_ms"] = derived_spd
+    else:
+        # Auto-fix COROS/3rd-party TCX files that export <Speed> in km/h instead of m/s
+        valid_spd = df["speed_ms"].dropna()
+        valid_spd = valid_spd[valid_spd > 0.5]
+        valid_der = derived_spd.dropna()
+        valid_der = valid_der[valid_der > 0.5]
+        if not valid_spd.empty and not valid_der.empty:
+            ratio = valid_spd.median() / valid_der.median()
+            if ratio > 1.8 or ratio < 0.55:
+                df["speed_ms"] = derived_spd
 
     valid_cad = df["cadence_raw"].dropna()
     if not valid_cad.empty and valid_cad.median() < 115:
@@ -519,22 +531,61 @@ def fit_hr_speed_model(df: pd.DataFrame, order: int = 1) -> dict | None:
 
     x = df["speed_kmh"].to_numpy(dtype=float)
     y = df["hr"].to_numpy(dtype=float)
+    t_min = (df["elapsed_sec"].to_numpy(dtype=float) / 60.0) if "elapsed_sec" in df.columns else np.zeros_like(x)
     n = len(x)
 
     if np.std(x) < 1e-4:
         return None
 
     constrained = False
-    if order == 2 and n >= 12 and len(np.unique(np.round(x, 2))) >= 5:
+    iso_v = None
+    iso_hr = None
+    drift_bpm_per_min = 0.0
+    t_ref_min = float(np.median(t_min))
+
+    if order == 3:
+        # Purely Data-Driven Monotonic Curve (Pool Adjacent Violators Algorithm)
+        idx = np.argsort(x)
+        x_sorted, y_sorted = x[idx], y[idx]
+        iso_res = isotonic_regression(y_sorted, increasing=True)
+        y_iso_sorted = np.asarray(iso_res.x, dtype=float)
+
+        # Deduplicate x values by taking mean of isotonic fit at identical speeds
+        iso_df = pd.DataFrame({"v": np.round(x_sorted, 3), "hr": y_iso_sorted}).groupby("v", as_index=False)["hr"].mean()
+        iso_v = iso_df["v"].to_numpy(dtype=float)
+        iso_hr = iso_df["hr"].to_numpy(dtype=float)
+
+        y_hat = np.interp(x, iso_v, iso_hr)
+        coeffs = np.array([0.0, float(np.mean(y))])
+        dof = max(n - len(np.unique(np.round(y_iso_sorted, 2))), 1)
+
+    elif order == 4 and np.std(t_min) > 1.0:
+        # Multi-Variable Cardiac Drift: HR(v, t) = b0 + b1*v + b2*t_min
+        A = np.column_stack([x, t_min, np.ones(n)])
+        beta, _, _, _ = np.linalg.lstsq(A, y, rcond=None)
+        b1, b2, b0 = float(beta[0]), float(beta[1]), float(beta[2])
+        if b1 < 4.0:
+            constrained = True
+            b1 = 10.0
+            b2 = max(0.0, min(b2, 1.5))
+            b0 = float(np.mean(y) - b1 * np.mean(x) - b2 * np.mean(t_min))
+        drift_bpm_per_min = b2
+        # Project to median run duration for 2D plotting & zone tables
+        coeffs = np.array([b1, b0 + b2 * t_ref_min])
+        y_hat = b1 * x + b2 * t_min + b0
+        dof = max(n - 3, 1)
+
+    elif order == 2 and n >= 12 and len(np.unique(np.round(x, 2))) >= 5:
         coeffs = np.polyfit(x, y, deg=2)
         v_check = np.linspace(np.min(x), np.max(x), 10)
         if np.any(2.0 * coeffs[0] * v_check + coeffs[1] < 3.0):
             order = 1
         else:
             y_hat = np.polyval(coeffs, x)
-            dof = n - 3
+            dof = max(n - 3, 1)
 
-    if order == 1:
+    if order == 1 or (order == 4 and np.std(t_min) <= 1.0):
+        order = 1
         res = stats.theilslopes(y, x)
         slope, intercept = float(res.slope), float(res.intercept)
         if slope < 4.0:
@@ -543,7 +594,7 @@ def fit_hr_speed_model(df: pd.DataFrame, order: int = 1) -> dict | None:
             intercept = float(np.mean(y) - slope * np.mean(x))
         coeffs = np.array([slope, intercept])
         y_hat = slope * x + intercept
-        dof = n - 2
+        dof = max(n - 2, 1)
 
     residuals = y - y_hat
     ss_res = float(np.sum(residuals ** 2))
@@ -556,6 +607,10 @@ def fit_hr_speed_model(df: pd.DataFrame, order: int = 1) -> dict | None:
         "order": order,
         "coeffs": coeffs,
         "constrained": constrained,
+        "iso_v": iso_v,
+        "iso_hr": iso_hr,
+        "drift_bpm_per_min": drift_bpm_per_min,
+        "t_ref_min": t_ref_min,
         "n": n,
         "dof": dof,
         "r2": r2,
@@ -570,15 +625,27 @@ def fit_hr_speed_model(df: pd.DataFrame, order: int = 1) -> dict | None:
 
 def predict_hr_from_speed(model: dict, v_kmh: np.ndarray | float):
     v = np.asarray(v_kmh, dtype=float)
-    hr_pred = np.polyval(model["coeffs"], v)
+    if model["order"] == 3 and model["iso_v"] is not None:
+        hr_pred = np.interp(v, model["iso_v"], model["iso_hr"])
+    else:
+        hr_pred = np.polyval(model["coeffs"], v)
     leverage = 1.0 + (1.0 / model["n"]) + ((v - model["x_mean"]) ** 2) / max(model["sxx"], 1e-6)
     half_width = model["t_crit"] * model["s_err"] * np.sqrt(leverage)
     return hr_pred, hr_pred - half_width, hr_pred + half_width
 
 
 def predict_speed_from_hr(model: dict, target_hr: float) -> tuple[float | None, float | None, float | None]:
+    if model["order"] == 3 and model["iso_v"] is not None:
+        hr_arr, v_arr = model["iso_hr"], model["iso_v"]
+        if target_hr < hr_arr[0] or target_hr > hr_arr[-1]:
+            return None, None, None
+        v_mid = float(np.interp(target_hr, hr_arr, v_arr))
+        v_lo = float(np.interp(max(hr_arr[0], target_hr - model["s_err"]), hr_arr, v_arr))
+        v_hi = float(np.interp(min(hr_arr[-1], target_hr + model["s_err"]), hr_arr, v_arr))
+        return v_mid, min(v_lo, v_hi), max(v_lo, v_hi)
+
     coeffs = model["coeffs"]
-    if model["order"] == 1:
+    if model["order"] in (1, 4):
         slope, intercept = coeffs[0], coeffs[1]
         if abs(slope) < 1e-5:
             return None, None, None
@@ -762,11 +829,18 @@ with st.expander(f"⚙️ {selected_profile}'s Physiology, GPS Cutoff & Window S
             format_func=lambda s: "Raw points" if s == 1 else f"{s}s median bins",
             key=f"bin_sec_{profile_slug}",
         )
+        model_opts = [1, 2, 3, 4]
+        model_labels = {
+            1: "Linear HR(v) — Aerobic Standard",
+            2: "Quadratic HR(v) — Upper-End Curve",
+            3: "Isotonic — Pure Data-Driven (No Formula)",
+            4: "Cardiac Drift — Speed + Time (Multi-Var)",
+        }
         model_order_in = st.selectbox(
             "Regression Curve",
-            options=[1, 2],
-            index=0 if settings["model_order"] == 1 else 1,
-            format_func=lambda o: "Linear HR(v) — Aerobic Standard" if o == 1 else "Quadratic HR(v) — Upper-End Curve",
+            options=model_opts,
+            index=model_opts.index(settings["model_order"]) if settings["model_order"] in model_opts else 0,
+            format_func=lambda o: model_labels[o],
             key=f"order_{profile_slug}",
         )
 
@@ -929,9 +1003,16 @@ with tab_target:
             rf"\quad\Longleftrightarrow\quad"
             rf"\text{{HR}}(p) = {c_val:.1f} + \frac{{{60.0 * m_val:.0f}}}{{p}}"
         )
-    else:
+    elif model["order"] == 2:
         a_val, b_val, c_val = model["coeffs"]
         eq_latex = rf"\text{{HR}}(v) = {a_val:.3f}\,v^2 + {b_val:.2f}\,v + {c_val:.1f}"
+    elif model["order"] == 3:
+        eq_latex = r"\text{HR}(v) = f_{\text{isotonic}}(v)\quad (\text{Non-parametric, } \frac{df}{dv} \ge 0)"
+    else:
+        m_val, c_ref = model["coeffs"]
+        b2 = model["drift_bpm_per_min"]
+        b0 = c_ref - b2 * model["t_ref_min"]
+        eq_latex = rf"\text{{HR}}(v, t) = {m_val:.2f}\,v + {b2:+.2f}\,t_{{\text{{min}}}} + {b0:.1f}"
 
     st.latex(eq_latex)
     m1, m2, m3 = st.columns(3)
