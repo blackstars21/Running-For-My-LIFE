@@ -1291,69 +1291,85 @@ with tab_trend:
 
 
 # ===========================================================================
-# TAB 4: Stored Run Management, Quality Audit & Backup
+# TAB 4: Stored Run Management, Bulk Delete & Backup
 # ===========================================================================
 with tab_data:
     st.markdown(f"**{selected_profile}'s Stored Runs ({len(runs_meta)})**")
+    st.caption("Tap the **Select** checkboxes in the table (or use quick-select below) to delete multiple logs at once.")
 
     valid_counts = clean_all.groupby("run_id").size().to_dict()
+
+    # Initialize bulk-selection state per profile
+    sel_state_key = f"bulk_sel_ids_{profile_slug}"
+    if sel_state_key not in st.session_state:
+        st.session_state[sel_state_key] = set()
+
+    rev_meta = list(reversed(runs_meta))
+    all_ids = [m["run_id"] for m in rev_meta]
+
+    # Quick-select helper buttons (mobile-friendly)
+    q1, q2, q3 = st.columns(3)
+    with q1:
+        if st.button("☑️ Select All", use_container_width=True, key=f"sel_all_{profile_slug}"):
+            st.session_state[sel_state_key] = set(all_ids)
+            st.rerun()
+    with q2:
+        if st.button("⚠️ Low GPS (<20%)", use_container_width=True, key=f"sel_low_{profile_slug}"):
+            low_ids = set()
+            for m in rev_meta:
+                kept_sec = valid_counts.get(m["run_id"], 0) * settings["bin_sec"]
+                ret = min(100.0, (kept_sec / max(m["duration_sec"], 1.0)) * 100.0)
+                if ret < 20.0:
+                    low_ids.add(m["run_id"])
+            st.session_state[sel_state_key] = low_ids
+            st.rerun()
+    with q3:
+        if st.button("✖️ Clear", use_container_width=True, key=f"sel_clr_{profile_slug}"):
+            st.session_state[sel_state_key] = set()
+            st.rerun()
+
     audit_rows = []
-    for m in reversed(runs_meta):
+    for m in rev_meta:
         kept_bins = valid_counts.get(m["run_id"], 0)
         kept_sec = kept_bins * settings["bin_sec"]
         retention = min(100.0, (kept_sec / max(m["duration_sec"], 1.0)) * 100.0)
         audit_rows.append(
             {
+                "Select": m["run_id"] in st.session_state[sel_state_key],
                 "Date": m["run_date"],
                 "File": m["file_name"],
                 "Dist (km)": round(m["distance_m"] / 1000.0, 2),
                 "Avg/Max HR": f"{m['avg_hr'] or '—'} / {m['max_hr'] or '—'}",
                 "GPS Valid %": f"{retention:.0f}%",
+                "_run_id": m["run_id"],
             }
         )
-    st.dataframe(pd.DataFrame(audit_rows), hide_index=True, use_container_width=True)
 
-    run_options = {
-        f"{m['run_date']} — {m['file_name']} ({m['run_id'][-6:]})": m["run_id"]
-        for m in reversed(runs_meta)
-    }
-    selected_label = st.selectbox(
-        "Select a run to delete",
-        options=list(run_options.keys()),
-        key=f"del_sel_{profile_slug}",
+    audit_df = pd.DataFrame(audit_rows)
+
+    edited_df = st.data_editor(
+        audit_df.drop(columns=["_run_id"]),
+        column_config={
+            "Select": st.column_config.CheckboxColumn("Select", default=False, width="small"),
+            "Date": st.column_config.TextColumn("Date", disabled=True),
+            "File": st.column_config.TextColumn("File", disabled=True),
+            "Dist (km)": st.column_config.NumberColumn("Dist (km)", disabled=True, format="%.2f"),
+            "Avg/Max HR": st.column_config.TextColumn("Avg/Max HR", disabled=True),
+            "GPS Valid %": st.column_config.TextColumn("GPS Valid %", disabled=True),
+        },
+        hide_index=True,
+        use_container_width=True,
+        key=f"run_editor_{profile_slug}",
     )
-    if st.button("🗑️ Delete Selected Run", use_container_width=True, key=f"del_btn_{profile_slug}"):
-        target_id = run_options[selected_label]
-        raw_df = raw_df[raw_df["run_id"] != target_id].reset_index(drop=True)
-        runs_meta = [m for m in runs_meta if m["run_id"] != target_id]
-        st.session_state["raw_df"] = raw_df
-        st.session_state["runs_meta"] = runs_meta
-        sync_msg = save_store(selected_profile, raw_df, runs_meta, sync_github=True)
-        st.session_state["last_sync_status"] = sync_msg
-        st.rerun()
 
-    st.divider()
-    c_dl1, c_dl2 = st.columns(2)
-    with c_dl1:
-        st.download_button(
-            "⬇️ Export Clean Bins (CSV)",
-            data=clean_all.to_csv(index=False).encode("utf-8"),
-            file_name=f"{profile_slug}_hr_pace_clean_bins.csv",
-            mime="text/csv",
-            use_container_width=True,
-        )
-    with c_dl2:
-        backup_payload = json.dumps(
-            {
-                "profile": selected_profile,
-                "runs_meta": runs_meta,
-                "trackpoints": raw_df.assign(time=raw_df["time"].astype(str)).to_dict(orient="records"),
-            }
-        ).encode("utf-8")
-        st.download_button(
-            "💾 Full Backup (JSON)",
-            data=backup_payload,
-            file_name=f"{profile_slug}_hr_pace_backup.json",
-            mime="application/json",
-            use_container_width=True,
-        )
+    selected_ids = set(audit_df.loc[edited_df["Select"].to_numpy(), "_run_id"].tolist())
+    st.session_state[sel_state_key] = selected_ids
+
+    del_count = len(selected_ids)
+    del_label = f"🗑️ Delete {del_count} Selected Log(s)" if del_count > 0 else "🗑️ Select Logs Above to Delete"
+
+    if st.button(
+        del_label,
+        type="primary" if del_count > 0 else "secondary",
+        disabled=(del_count == 0),
+        use_
