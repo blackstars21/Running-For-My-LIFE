@@ -334,7 +334,7 @@ def process_trackpoints(df: pd.DataFrame, settings: dict) -> pd.DataFrame:
     bin_sec = int(settings["bin_sec"])
     filter_dropouts = bool(settings["filter_dropouts"])
     min_cadence = float(settings["min_cadence_spm"])
-    warmup_trim_sec = 90.0  # Exclude initial HR ramp-up transient
+    warmup_trim_sec = 90.0
 
     processed_runs = []
     for run_id, grp in df.groupby("run_id", sort=False):
@@ -392,6 +392,14 @@ def process_trackpoints(df: pd.DataFrame, settings: dict) -> pd.DataFrame:
             ].copy()
 
         agg["speed_kmh"] = agg["speed_ms"] * 3.6
+
+        # Steady-state filter: strip accelerations, decelerations, and interval recovery drops
+        dv_kmh = agg["speed_kmh"].diff().abs().fillna(0.0)
+        dhr = agg["hr"].diff().fillna(0.0)
+        steady_mask = (dv_kmh <= 0.8) & (dhr >= -4.0)
+        if steady_mask.sum() >= 6:
+            agg = agg.loc[steady_mask].copy()
+
         agg["pace_sec"] = 3600.0 / agg["speed_kmh"]
         agg["pace_min"] = agg["pace_sec"] / 60.0
         processed_runs.append(agg)
@@ -399,7 +407,6 @@ def process_trackpoints(df: pd.DataFrame, settings: dict) -> pd.DataFrame:
     if not processed_runs:
         return pd.DataFrame()
     return pd.concat(processed_runs, ignore_index=True)
-
 
 # ---------------------------------------------------------------------------
 # Mathematical Regression & Prediction Engine
@@ -418,7 +425,6 @@ def fit_hr_speed_model(df: pd.DataFrame, order: int = 1) -> dict | None:
     constrained = False
     if order == 2 and n >= 12 and len(np.unique(np.round(x, 2))) >= 5:
         coeffs = np.polyfit(x, y, deg=2)
-        # Verify positive slope across the observed speed range
         v_check = np.linspace(np.min(x), np.max(x), 10)
         if np.any(2.0 * coeffs[0] * v_check + coeffs[1] < 3.0):
             order = 1
@@ -427,11 +433,12 @@ def fit_hr_speed_model(df: pd.DataFrame, order: int = 1) -> dict | None:
             dof = n - 3
 
     if order == 1:
-        slope, intercept, _, _, _ = stats.linregress(x, y)
-        # Enforce physiological monotonicity: HR must increase with speed
+        # Robust Theil-Sen slope resists outlier recovery/drift clusters
+        res = stats.theilslopes(y, x)
+        slope, intercept = float(res.slope), float(res.intercept)
         if slope < 4.0:
             constrained = True
-            slope = 10.0  # Standard aerobic cardiac cost (~10 bpm per km/h)
+            slope = 10.0
             intercept = float(np.mean(y) - slope * np.mean(x))
         coeffs = np.array([slope, intercept])
         y_hat = slope * x + intercept
