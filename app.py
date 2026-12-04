@@ -792,7 +792,7 @@ with tab_target:
 
     st.latex(eq_latex)
     m1, m2, m3 = st.columns(3)
-    m1.metric("Model R²", f"{model['r2']:.3f}")
+    m1.metric("Model R²", "Anchored" if model.get("constrained") else f"{model['r2']:.3f}")
     m2.metric("Residual σₑ", f"±{model['s_err']:.1f} bpm")
     m3.metric("Clean Bins", f"{model['n']}")
 
