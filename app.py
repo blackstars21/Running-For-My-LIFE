@@ -163,7 +163,6 @@ def load_settings(profile_name: str) -> dict:
     defaults = get_default_settings(profile_name)
     _, _, _, settings_path = get_profile_paths(slug)
 
-    # Check profile-specific settings first, then legacy root path for Ian
     candidate_paths = [settings_path]
     if slug == "ian":
         candidate_paths.append(DATA_ROOT / "user_settings.json")
@@ -239,12 +238,12 @@ def save_store(profile_name: str, df: pd.DataFrame, meta: list[dict], sync_githu
         ok1, msg1 = github_push_file(
             f"data/{slug}/runs_meta.json",
             meta_bytes,
-            f"Auto-save TCX metadata ({profile_name})",
+            f"Auto-save workout metadata ({profile_name})",
         )
         ok2, _ = github_push_file(
             f"data/{slug}/trackpoints.parquet",
             pq_bytes,
-            f"Auto-save TCX trackpoints ({profile_name})",
+            f"Auto-save workout trackpoints ({profile_name})",
         )
         return (
             f"Auto-saved ({profile_name}) & synced to GitHub"
@@ -288,9 +287,9 @@ def haversine_m(lat1, lon1, lat2, lon2):
 
 
 # ---------------------------------------------------------------------------
-# TCX Parser (Apple Watch / Garmin / Strava / HealthFit / WorkOutDoors)
+# Unified TCX & GPX Parser (Apple Watch / Garmin / Strava / HealthFit / WorkOutDoors)
 # ---------------------------------------------------------------------------
-def parse_tcx_bytes(raw_bytes: bytes, file_name: str) -> tuple[pd.DataFrame, dict]:
+def parse_workout_bytes(raw_bytes: bytes, file_name: str) -> tuple[pd.DataFrame, dict]:
     text = raw_bytes.decode("utf-8", errors="ignore")
     text = re.sub(r'\sxmlns(:\w+)?="[^"]+"', "", text)
     text = re.sub(r'\s\w+:schemaLocation="[^"]+"', "", text)
@@ -298,37 +297,67 @@ def parse_tcx_bytes(raw_bytes: bytes, file_name: str) -> tuple[pd.DataFrame, dic
 
     root = ET.fromstring(text)
     file_hash = hashlib.sha256(raw_bytes).hexdigest()[:16]
+    is_gpx = root.tag.lower().endswith("gpx") or bool(root.findall(".//trkpt"))
 
     rows = []
-    for tp in root.findall(".//Trackpoint"):
-        t_str = tp.findtext("Time")
-        if not t_str:
-            continue
-        hr_str = tp.findtext("HeartRateBpm/Value")
-        dist_str = tp.findtext("DistanceMeters")
-        alt_str = tp.findtext("AltitudeMeters")
-        lat_str = tp.findtext("Position/LatitudeDegrees")
-        lon_str = tp.findtext("Position/LongitudeDegrees")
-        spd_str = tp.findtext(".//Speed")
-        cad_str = tp.findtext(".//RunCadence")
-        watts_str = tp.findtext(".//Watts")
-
-        rows.append(
-            {
-                "time": t_str,
-                "hr": float(hr_str) if hr_str is not None else np.nan,
-                "distance_m": float(dist_str) if dist_str is not None else np.nan,
-                "altitude_m": float(alt_str) if alt_str is not None else np.nan,
-                "lat": float(lat_str) if lat_str is not None else np.nan,
-                "lon": float(lon_str) if lon_str is not None else np.nan,
-                "speed_ms": float(spd_str) if spd_str is not None else np.nan,
-                "cadence_raw": float(cad_str) if cad_str is not None else np.nan,
-                "watts": float(watts_str) if watts_str is not None else np.nan,
-            }
-        )
+    if is_gpx:
+        for tp in root.findall(".//trkpt"):
+            t_str = tp.findtext("time")
+            if not t_str:
+                continue
+            lat_str = tp.attrib.get("lat")
+            lon_str = tp.attrib.get("lon")
+            ele_str = tp.findtext("ele")
+            hr_str = tp.findtext(".//hr")
+            cad_str = tp.findtext(".//cad")
+            spd_str = tp.findtext(".//speed")
+            watts_str = (
+                tp.findtext(".//PowerInWatts")
+                or tp.findtext(".//power")
+                or tp.findtext(".//watts")
+            )
+            rows.append(
+                {
+                    "time": t_str,
+                    "hr": float(hr_str) if hr_str is not None else np.nan,
+                    "distance_m": np.nan,
+                    "altitude_m": float(ele_str) if ele_str is not None else np.nan,
+                    "lat": float(lat_str) if lat_str is not None else np.nan,
+                    "lon": float(lon_str) if lon_str is not None else np.nan,
+                    "speed_ms": float(spd_str) if spd_str is not None else np.nan,
+                    "cadence_raw": float(cad_str) if cad_str is not None else np.nan,
+                    "watts": float(watts_str) if watts_str is not None else np.nan,
+                }
+            )
+    else:
+        for tp in root.findall(".//Trackpoint"):
+            t_str = tp.findtext("Time")
+            if not t_str:
+                continue
+            hr_str = tp.findtext("HeartRateBpm/Value")
+            dist_str = tp.findtext("DistanceMeters")
+            alt_str = tp.findtext("AltitudeMeters")
+            lat_str = tp.findtext("Position/LatitudeDegrees")
+            lon_str = tp.findtext("Position/LongitudeDegrees")
+            spd_str = tp.findtext(".//Speed")
+            cad_str = tp.findtext(".//RunCadence")
+            watts_str = tp.findtext(".//Watts")
+            rows.append(
+                {
+                    "time": t_str,
+                    "hr": float(hr_str) if hr_str is not None else np.nan,
+                    "distance_m": float(dist_str) if dist_str is not None else np.nan,
+                    "altitude_m": float(alt_str) if alt_str is not None else np.nan,
+                    "lat": float(lat_str) if lat_str is not None else np.nan,
+                    "lon": float(lon_str) if lon_str is not None else np.nan,
+                    "speed_ms": float(spd_str) if spd_str is not None else np.nan,
+                    "cadence_raw": float(cad_str) if cad_str is not None else np.nan,
+                    "watts": float(watts_str) if watts_str is not None else np.nan,
+                }
+            )
 
     if not rows:
-        raise ValueError(f"No <Trackpoint> records found in {file_name}.")
+        raise ValueError(f"No trackpoints found in {file_name}.")
 
     df = pd.DataFrame(rows)
     df["time"] = pd.to_datetime(df["time"], utc=True, errors="coerce")
@@ -337,13 +366,15 @@ def parse_tcx_bytes(raw_bytes: bytes, file_name: str) -> tuple[pd.DataFrame, dic
     dt = df["time"].diff().dt.total_seconds().fillna(1.0).clip(lower=0.2)
     df["elapsed_sec"] = (df["time"] - df["time"].iloc[0]).dt.total_seconds()
 
+    # Derive distance & speed from lat/lon when missing (standard for GPX)
+    if df["distance_m"].isna().all() and not df["lat"].isna().all():
+        dd = haversine_m(df["lat"].shift(1), df["lon"].shift(1), df["lat"], df["lon"]).fillna(0.0)
+        df["distance_m"] = dd.cumsum()
+    else:
+        dd = df["distance_m"].diff().fillna(0.0).clip(lower=0.0)
+
     if df["speed_ms"].isna().all():
-        if not df["distance_m"].isna().all():
-            dd = df["distance_m"].diff().fillna(0.0).clip(lower=0.0)
-            df["speed_ms"] = (dd / dt).rolling(3, min_periods=1, center=True).mean()
-        elif not df["lat"].isna().all():
-            dd = haversine_m(df["lat"].shift(1), df["lon"].shift(1), df["lat"], df["lon"]).fillna(0.0)
-            df["speed_ms"] = (dd / dt).rolling(3, min_periods=1, center=True).mean()
+        df["speed_ms"] = (dd / dt).rolling(3, min_periods=1, center=True).mean()
 
     valid_cad = df["cadence_raw"].dropna()
     if not valid_cad.empty and valid_cad.median() < 115:
@@ -381,7 +412,7 @@ def parse_tcx_bytes(raw_bytes: bytes, file_name: str) -> tuple[pd.DataFrame, dic
 
 
 # ---------------------------------------------------------------------------
-# Signal Filtering, Lag Alignment & Steady-State Binning
+# Signal Filtering, Time-Based Lag Alignment & Steady-State Binning
 # ---------------------------------------------------------------------------
 def process_trackpoints(df: pd.DataFrame, settings: dict) -> pd.DataFrame:
     if df.empty:
@@ -399,8 +430,19 @@ def process_trackpoints(df: pd.DataFrame, settings: dict) -> pd.DataFrame:
     for run_id, grp in df.groupby("run_id", sort=False):
         g = grp.sort_values("time").copy().reset_index(drop=True)
 
+        # True time-based interpolation works for both 1s TCX and variable 2-4s GPX
         if lag_sec > 0:
-            g["hr_aligned"] = g["hr"].shift(-lag_sec)
+            valid_hr = g["hr"].notna()
+            if valid_hr.sum() >= 2:
+                g["hr_aligned"] = np.interp(
+                    g["elapsed_sec"].to_numpy(dtype=float) + lag_sec,
+                    g.loc[valid_hr, "elapsed_sec"].to_numpy(dtype=float),
+                    g.loc[valid_hr, "hr"].to_numpy(dtype=float),
+                    left=np.nan,
+                    right=np.nan,
+                )
+            else:
+                g["hr_aligned"] = g["hr"]
         else:
             g["hr_aligned"] = g["hr"]
 
@@ -626,11 +668,11 @@ runs_meta: list[dict] = st.session_state["runs_meta"]
 st.caption(st.session_state["last_sync_status"])
 
 # ---------------------------------------------------------------------------
-# Multi-File Auto-Saving TCX Uploader (Scoped to Active Profile)
+# Multi-File Auto-Saving Workout Uploader (.tcx & .gpx, Scoped to Profile)
 # ---------------------------------------------------------------------------
 uploaded_files = st.file_uploader(
-    f"Upload `.tcx` files for **{selected_profile}** (auto-saves & updates model)",
-    type=["tcx", "xml"],
+    f"Upload `.tcx` or `.gpx` files for **{selected_profile}** (auto-saves & updates model)",
+    type=["tcx", "gpx", "xml"],
     accept_multiple_files=True,
     key=f"tcx_multi_uploader_{profile_slug}",
 )
@@ -649,7 +691,7 @@ if uploaded_files:
             skipped_dups += 1
             continue
         try:
-            parsed_df, meta = parse_tcx_bytes(raw_bytes, uf.name)
+            parsed_df, meta = parse_workout_bytes(raw_bytes, uf.name)
             new_dfs.append(parsed_df)
             runs_meta.append(meta)
             existing_hashes.add(f_hash)
@@ -717,7 +759,7 @@ with st.expander(f"⚙️ {selected_profile}'s Physiology, GPS Cutoff & Window S
             "Steady-State Binning",
             options=bin_opts,
             index=bin_opts.index(settings["bin_sec"]) if settings["bin_sec"] in bin_opts else 2,
-            format_func=lambda s: "Raw 1s points" if s == 1 else f"{s}s median bins",
+            format_func=lambda s: "Raw points" if s == 1 else f"{s}s median bins",
             key=f"bin_sec_{profile_slug}",
         )
         model_order_in = st.selectbox(
@@ -757,8 +799,8 @@ with st.expander(f"⚙️ {selected_profile}'s Physiology, GPS Cutoff & Window S
 # ---------------------------------------------------------------------------
 if raw_df.empty:
     st.info(
-        f"No TCX runs stored for **{selected_profile}** yet. Tap **Browse files** above to upload "
-        "one or more `.tcx` files. Uploads are saved exclusively under this profile."
+        f"No runs stored for **{selected_profile}** yet. Tap **Browse files** above to upload "
+        "one or more `.tcx` or `.gpx` files. Uploads are saved exclusively under this profile."
     )
     st.stop()
 
