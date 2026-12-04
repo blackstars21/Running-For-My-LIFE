@@ -1,0 +1,14 @@
+[
+  {
+    "run_id": "20261202T111127Z_7745b8d6",
+    "file_hash": "7745b8d67ac96ffb",
+    "file_name": "CorosRun.tcx",
+    "start_time_utc": "2026-12-02T11:11:27+00:00",
+    "run_date": "2026-12-02",
+    "duration_sec": 3238.0,
+    "distance_m": 6686.0,
+    "raw_points": 3218,
+    "avg_hr": 142.0,
+    "max_hr": 171
+  }
+]
