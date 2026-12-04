@@ -672,7 +672,7 @@ st.caption(st.session_state["last_sync_status"])
 # ---------------------------------------------------------------------------
 uploaded_files = st.file_uploader(
     f"Upload `.tcx` or `.gpx` files for **{selected_profile}** (auto-saves & updates model)",
-    type=["tcx", "gpx", "xml"],
+    type=None,
     accept_multiple_files=True,
     key=f"tcx_multi_uploader_{profile_slug}",
 )
