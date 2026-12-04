@@ -1,5 +1,17 @@
 [
   {
+    "run_id": "20261201T094226Z_8678aed5",
+    "file_hash": "8678aed5778e554f",
+    "file_name": "SingaporeRun20261201174226.tcx",
+    "start_time_utc": "2026-12-01T09:42:26+00:00",
+    "run_date": "2026-12-01",
+    "duration_sec": 3939.0,
+    "distance_m": 10169.0,
+    "raw_points": 3940,
+    "avg_hr": 170.8,
+    "max_hr": 181
+  },
+  {
     "run_id": "20261202T111127Z_7745b8d6",
     "file_hash": "7745b8d67ac96ffb",
     "file_name": "CorosRun.tcx",
