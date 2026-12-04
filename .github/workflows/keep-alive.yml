@@ -1,0 +1,55 @@
+name: Keep Streamlit App Awake
+
+on:
+  schedule:
+    # Runs every 8 hours (00:00, 08:00, 16:00 UTC) so Streamlit Cloud never puts the container to sleep
+    - cron: "0 */8 * * *"
+  workflow_dispatch:
+
+jobs:
+  ping-streamlit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Playwright & Chromium
+        run: |
+          pip install playwright
+          playwright install chromium
+
+      - name: Open Streamlit URL and wait for WebSocket render
+        env:
+          STREAMLIT_APP_URL: ${{ secrets.STREAMLIT_APP_URL }}
+        run: |
+          python - <<'EOF'
+          import os, sys
+          from playwright.sync_api import sync_playwright
+
+          url = os.environ.get("STREAMLIT_APP_URL", "").strip()
+          if not url:
+              print("ERROR: STREAMLIT_APP_URL secret is not set.")
+              sys.exit(1)
+
+          with sync_playwright() as p:
+              browser = p.chromium.launch(headless=True)
+              page = browser.new_page()
+              print(f"Navigating to {url} ...")
+              page.goto(url, wait_until="domcontentloaded", timeout=60000)
+
+              # If Streamlit Cloud shows the sleep screen, click the wake-up button
+              wake_btn = page.locator("button:has-text('Yes, get this app back up')")
+              if wake_btn.count() > 0:
+                  print("App was sleeping — clicking wake button...")
+                  wake_btn.first.click()
+
+              # Wait until the live Streamlit app container renders over WebSocket
+              page.wait_for_selector('[data-testid="stAppViewContainer"]', timeout=90000)
+              page.wait_for_timeout(8000)
+              print("Streamlit WebSocket connected and app rendered successfully.")
+              browser.close()
+          EOF
