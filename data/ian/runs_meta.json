@@ -1,1 +1,26 @@
-[]
+[
+  {
+    "run_id": "20261120T134229Z_cb1c2207",
+    "file_hash": "cb1c22072976171d",
+    "file_name": "Friday Night Run (2).tcx",
+    "start_time_utc": "2026-11-20T13:42:29.827000+00:00",
+    "run_date": "2026-11-20",
+    "duration_sec": 2051.2,
+    "distance_m": 4743.9,
+    "raw_points": 2047,
+    "avg_hr": 154.3,
+    "max_hr": 182
+  },
+  {
+    "run_id": "20261127T134718Z_5d2379b3",
+    "file_hash": "5d2379b3c6dfb631",
+    "file_name": "Friday Night Run.tcx",
+    "start_time_utc": "2026-11-27T13:47:18.973000+00:00",
+    "run_date": "2026-11-27",
+    "duration_sec": 2299.0,
+    "distance_m": 5350.0,
+    "raw_points": 2297,
+    "avg_hr": 160.1,
+    "max_hr": 185
+  }
+]
