@@ -334,18 +334,17 @@ def process_trackpoints(df: pd.DataFrame, settings: dict) -> pd.DataFrame:
     bin_sec = int(settings["bin_sec"])
     filter_dropouts = bool(settings["filter_dropouts"])
     min_cadence = float(settings["min_cadence_spm"])
+    warmup_trim_sec = 90.0  # Exclude initial HR ramp-up transient
 
     processed_runs = []
     for run_id, grp in df.groupby("run_id", sort=False):
         g = grp.sort_values("time").copy().reset_index(drop=True)
 
-        # Shift HR backward by cardiac kinetics lag so HR aligns with the effort causing it
         if lag_sec > 0:
             g["hr_aligned"] = g["hr"].shift(-lag_sec)
         else:
             g["hr_aligned"] = g["hr"]
 
-        # Detect sudden GPS multipath speed crashes while cadence stays steady
         if filter_dropouts:
             rolling_med_spd = g["speed_ms"].rolling(9, min_periods=3, center=True).median()
             sudden_drop = (rolling_med_spd >= min_speed_ms) & (g["speed_ms"] < 0.72 * rolling_med_spd)
@@ -355,7 +354,8 @@ def process_trackpoints(df: pd.DataFrame, settings: dict) -> pd.DataFrame:
             cad_ok = True
 
         valid_mask = (
-            g["speed_ms"].notna()
+            (g["elapsed_sec"] >= warmup_trim_sec)
+            & g["speed_ms"].notna()
             & g["hr_aligned"].notna()
             & (g["speed_ms"] >= min_speed_ms)
             & (g["speed_ms"] <= max_speed_ms)
@@ -385,7 +385,6 @@ def process_trackpoints(df: pd.DataFrame, settings: dict) -> pd.DataFrame:
                     watts=("watts", "median"),
                 )
             )
-            # Re-verify bin median satisfies cutoff
             agg = agg[agg["speed_ms"] >= min_speed_ms].copy()
         else:
             agg = g_valid.rename(columns={"hr_aligned": "hr"})[
@@ -416,13 +415,24 @@ def fit_hr_speed_model(df: pd.DataFrame, order: int = 1) -> dict | None:
     if np.std(x) < 1e-4:
         return None
 
+    constrained = False
     if order == 2 and n >= 12 and len(np.unique(np.round(x, 2))) >= 5:
-        coeffs = np.polyfit(x, y, deg=2)  # [a, b, c] for a*x^2 + b*x + c
-        y_hat = np.polyval(coeffs, x)
-        dof = n - 3
-    else:
-        order = 1
-        slope, intercept, r_val, p_val, std_err = stats.linregress(x, y)
+        coeffs = np.polyfit(x, y, deg=2)
+        # Verify positive slope across the observed speed range
+        v_check = np.linspace(np.min(x), np.max(x), 10)
+        if np.any(2.0 * coeffs[0] * v_check + coeffs[1] < 3.0):
+            order = 1
+        else:
+            y_hat = np.polyval(coeffs, x)
+            dof = n - 3
+
+    if order == 1:
+        slope, intercept, _, _, _ = stats.linregress(x, y)
+        # Enforce physiological monotonicity: HR must increase with speed
+        if slope < 4.0:
+            constrained = True
+            slope = 10.0  # Standard aerobic cardiac cost (~10 bpm per km/h)
+            intercept = float(np.mean(y) - slope * np.mean(x))
         coeffs = np.array([slope, intercept])
         y_hat = slope * x + intercept
         dof = n - 2
@@ -432,11 +442,12 @@ def fit_hr_speed_model(df: pd.DataFrame, order: int = 1) -> dict | None:
     ss_tot = float(np.sum((y - np.mean(y)) ** 2))
     r2 = 1.0 - (ss_res / ss_tot) if ss_tot > 0 else 0.0
     s_err = math.sqrt(ss_res / max(dof, 1))
-    t_crit = float(stats.t.ppf(0.95, df=max(dof, 1)))  # 90% prediction interval
+    t_crit = float(stats.t.ppf(0.95, df=max(dof, 1)))
 
     return {
         "order": order,
         "coeffs": coeffs,
+        "constrained": constrained,
         "n": n,
         "dof": dof,
         "r2": r2,
@@ -447,7 +458,6 @@ def fit_hr_speed_model(df: pd.DataFrame, order: int = 1) -> dict | None:
         "v_min": float(np.min(x)),
         "v_max": float(np.max(x)),
     }
-
 
 def predict_hr_from_speed(model: dict, v_kmh: np.ndarray | float):
     v = np.asarray(v_kmh, dtype=float)
