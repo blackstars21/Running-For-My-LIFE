@@ -26,7 +26,7 @@ jobs:
           STREAMLIT_APP_URL: ${{ secrets.STREAMLIT_APP_URL }}
         run: |
           python - <<'EOF'
-          import os, sys
+          import os, sys, time
           from playwright.sync_api import sync_playwright
 
           url = os.environ.get("STREAMLIT_APP_URL", "").strip()
@@ -37,15 +37,38 @@ jobs:
           with sync_playwright() as p:
               browser = p.chromium.launch(headless=True)
               page = browser.new_page()
-              print(f"Navigating to {url} ...")
+              print("Navigating to Streamlit app...")
               page.goto(url, wait_until="domcontentloaded", timeout=60000)
 
-              wake_btn = page.locator("button:has-text('Yes, get this app back up')")
-              if wake_btn.count() > 0:
-                  print("App was sleeping — clicking wake button...")
-                  wake_btn.first.click()
+              # Poll across outer page and all iframes for up to 90s
+              deadline = time.time() + 90
+              rendered = False
 
-              page.wait_for_selector('[data-testid="stAppViewContainer"]', timeout=90000)
+              while time.time() < deadline:
+                  for frame in page.frames:
+                      try:
+                          wake_btn = frame.locator("button:has-text('Yes, get this app back up')")
+                          if wake_btn.count() > 0 and wake_btn.first.is_visible():
+                              print("App was sleeping — clicking wake button...")
+                              wake_btn.first.click()
+                              time.sleep(5)
+
+                          app_view = frame.locator('[data-testid="stAppViewContainer"], .stApp')
+                          if app_view.count() > 0:
+                              rendered = True
+                              break
+                      except Exception:
+                          pass
+
+                  if rendered:
+                      break
+                  time.sleep(3)
+
+              if not rendered:
+                  print(f"Timed out. Page title: {page.title()!r} | Frames: {len(page.frames)}")
+                  sys.exit(1)
+
+              # Hold WebSocket open briefly so Streamlit registers active heartbeat
               page.wait_for_timeout(8000)
               print("Streamlit WebSocket connected and app rendered successfully.")
               browser.close()
